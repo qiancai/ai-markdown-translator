@@ -12,6 +12,7 @@ from section_matcher import (
     batch_match_sections_with_ai,
     get_corresponding_sections,
     get_corresponding_sections_json,
+    find_explicit_anchor_match,
     is_direct_match_candidate,
     is_system_variable_or_config,
     match_source_diff_to_target,
@@ -33,6 +34,54 @@ class FakeAIClient:
 
 
 class SectionMatcherRegressionTest(unittest.TestCase):
+    def test_localized_pricing_headings_match_unique_anchors_without_ai(self):
+        titles = ['Storage Pricing', 'Example-1', 'Example-2']
+        source = {
+            f'modified_{i}': {
+                'operation': 'modified', 'original_hierarchy': '## ' + title,
+                'old_content': '## ' + title + '\n\nOld\n',
+                'new_content': '## ' + title + '\n\nNew\n',
+            }
+            for i, title in enumerate(titles)
+        }
+        target_lines = [
+            '# 料金', '', '## ストレージ料金 {#storage-pricing}', '旧料金', '',
+            '## 例 1 {#example-1}', '旧例1', '', '## 例 2 {#example-2}', '旧例2',
+        ]
+        target_hierarchy = {1: target_lines[0], 3: target_lines[2],
+                            6: target_lines[5], 9: target_lines[8]}
+        ai = FakeAIClient([])
+        result = match_source_diff_to_target(
+            source, target_hierarchy, target_lines, ai,
+            {'source_language': 'English', 'target_language': 'Japanese'},
+            source_mode='commit',
+        )
+        self.assertEqual({'modified_0': '3', 'modified_1': '6', 'modified_2': '9'},
+                         {key: value['target_line'] for key, value in result.items()})
+        self.assertEqual([], ai.prompts)
+
+    def test_anchor_matching_rejects_ambiguous_or_incompatible_targets(self):
+        for source, target in [
+            ('## Example-1', {1: '## 例 1 {#example-1}', 4: '## 重複 {#example-1}'}),
+            ('## Example-1', {1: '### 例 1 {#example-1}'}),
+            ('## Example-1', {1: '## 例 2 {#example-2}'}),
+            ('## `example-1`', {1: '## 別の名前 {#example-1}'}),
+        ]:
+            with self.subTest(source=source, target=target):
+                self.assertIsNone(find_explicit_anchor_match(source, target))
+
+    def test_anchor_matching_uses_translation_slug_for_formatted_headings(self):
+        source = '## Feature <span class="version-mark">New in v8.5.0</span>'
+        target = {
+            3: '## 一般的な機能 {#feature}',
+            7: '## 新機能 {#feature-new-in-v850}',
+        }
+        # A unique but incorrect shortened anchor must not steal the match.
+        match = find_explicit_anchor_match(source, target)
+        self.assertEqual('7', match['target_line'])
+        self.assertIsNone(find_explicit_anchor_match(source, {3: target[3]}))
+
+
     def capture_ai_mapping_prompts(self):
         ai_client = FakeAIClient(
             [

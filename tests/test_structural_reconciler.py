@@ -15,6 +15,7 @@ from structural_reconciler import (
     _section_similarity_text,
     _split_into_heading_sections,
     _translate_preserving_custom_content,
+    reconcile_added_file,
     reconcile_restructured_file,
     reconcile_version_mark_only_change,
     split_into_blocks,
@@ -74,6 +75,101 @@ class MockAI:
 
     def prompts(self):
         return [call[0]["content"] for call in self.calls]
+
+
+class ReconcileAddedFileTest(unittest.TestCase):
+    def test_missing_languages_fail_before_ai_in_both_reconciliation_paths(self):
+        for key in ('source_language', 'target_language'):
+            for value in (None, '', '   ', 123):
+                config = {**REPO_CONFIG, key: value}
+                if value is None:
+                    config.pop(key)
+                for added in (True, False):
+                    with self.subTest(key=key, value=value, added=added):
+                        ai = MockAI()
+                        with self.assertRaisesRegex(ValueError, key):
+                            if added:
+                                reconcile_added_file(
+                                    'guide.md', '# Guide\n\nNew policy.\n',
+                                    '# ガイド\n\n旧設定。\n', ai, config,
+                                )
+                            else:
+                                reconcile_restructured_file(
+                                    'guide.md', '# Guide\n\nNew policy.\n',
+                                    '# Guide\n\nOld policy.\n',
+                                    '# ガイド\n\n旧設定。\n', ai, config,
+                                )
+                        self.assertEqual([], ai.calls)
+
+    def test_explicit_japanese_language_is_used_in_prompt(self):
+        ai = MockAI()
+        self.assertIsNotNone(reconcile_added_file(
+            'guide.md', '# Guide\n\nNew policy.\n', '# ガイド\n\n旧設定。\n',
+            ai, {**REPO_CONFIG, 'target_language': 'Japanese'},
+        ))
+        self.assertTrue(any('from English to Japanese' in p for p in ai.prompts()))
+
+    def test_rebuilds_all_head_prose_without_reusing_stale_target(self):
+        head = '# Guide\n\nUpdated policy.\n\n```sql\nSELECT 1;\n```\n'
+        target = '# ガイド\n\n古いポリシー。\n'
+        ai = MockAI()
+
+        result = reconcile_added_file('guide.md', head, target, ai, REPO_CONFIG)
+
+        self.assertEqual(head, result)
+        self.assertNotIn('古いポリシー', result)
+        self.assertTrue(any('古いポリシー' in prompt for prompt in ai.prompts()))
+        self.assertFalse(any('SELECT 1' in content for content in ai.contents()))
+
+    def test_missing_translation_fragment_declines_rebuild(self):
+        class EmptyAI:
+            def chat_completion(self, messages, temperature=0.1):
+                return ''
+
+        self.assertIsNone(reconcile_added_file(
+            'guide.md', '# Guide\n\nNew policy.\n', '# ガイド\n\n旧設定。\n',
+            EmptyAI(), REPO_CONFIG,
+        ))
+
+    def test_invalid_heading_output_declines_rebuild(self):
+        class NoHeadingsAI(MockAI):
+            def chat_completion(self, messages, temperature=0.1):
+                response = super().chat_completion(messages, temperature)
+                return response.replace('# Guide', 'Missing heading')
+
+        self.assertIsNone(reconcile_added_file(
+            'guide.md', '# Guide\n\nNew policy.\n', '# ガイド\n\n旧設定。\n',
+            NoHeadingsAI(), REPO_CONFIG,
+        ))
+
+    def test_preserves_localized_resource_cards_without_translating_them(self):
+        source = (
+            '# Guide\n\nNew policy.\n\n## Related resources\n\n'
+            '<RelatedResources>\n<ResourceCard title="English" />\n</RelatedResources>\n'
+        )
+        resources = (
+            '## 関連リソース\n\n'
+            '<RelatedResources>\n<ResourceCard title="日本語" />\n</RelatedResources>\n'
+        )
+        ai = MockAI()
+        result = reconcile_added_file(
+            'guide.md', source, '# ガイド\n\n旧設定。\n\n' + resources, ai,
+            {**REPO_CONFIG, 'ignore_resource_card_section': True},
+        )
+
+        self.assertEqual('# Guide\n\nNew policy.\n\n' + resources, result)
+        self.assertFalse(any('ResourceCard' in content for content in ai.contents()))
+
+    def test_removes_source_only_ignored_resource_cards(self):
+        source = (
+            '# Guide\n\nNew policy.\n\n## Related resources\n\n'
+            '<RelatedResources>\n<ResourceCard title="English" />\n</RelatedResources>\n'
+        )
+        result = reconcile_added_file(
+            'guide.md', source, '# ガイド\n\n旧設定。\n', MockAI(),
+            {**REPO_CONFIG, 'ignore_resource_card_section': True},
+        )
+        self.assertEqual('# Guide\n\nNew policy.\n', result)
 
 
 def _tags(content):

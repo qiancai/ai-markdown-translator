@@ -74,6 +74,15 @@ _VERSION_RE = re.compile(r"(?<![\w.])v?\d+(?:\.\d+){1,3}(?![\w.])", re.IGNORECAS
 _VERSION_MARK_PLACEHOLDER = "__VERSION_MARK_CONTENT__"
 
 
+def _translation_languages(repo_config):
+    """Require explicit languages instead of silently choosing a wrong locale."""
+    for key in ("source_language", "target_language"):
+        value = repo_config.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Missing or empty {key} in translation configuration")
+    return repo_config["source_language"], repo_config["target_language"]
+
+
 def _find_version_mark_span(content):
     """Return the sole balanced ``version-mark`` span in content.
 
@@ -1025,8 +1034,7 @@ def _reconcile_by_heading_sections(
 
     section_matches = _match_head_sections_to_base(base_sections, head_sections)
 
-    source_language = repo_config.get("source_language", "English")
-    target_language = repo_config.get("target_language", "Chinese")
+    source_language, target_language = _translation_languages(repo_config)
     output_sections = []
     fragments = []
     reused_sections = 0
@@ -1076,6 +1084,86 @@ def _reconcile_by_heading_sections(
         f"{new_sections} new section(s)"
     )
     return reconciled
+
+
+@file_log_context("source_file_path")
+def reconcile_added_file(
+    source_file_path,
+    head_source,
+    existing_target,
+    ai_client,
+    repo_config,
+    glossary_matcher=None,
+    source_mode="commit",
+):
+    """Rebuild an existing translation when the source retry predates its creation.
+
+    There is no source BASE to prove any prose unchanged. Translate all HEAD
+    prose, using the existing target only as a wording reference. Code and
+    ignored localized resource sections remain immutable. Return None on any
+    incomplete or structurally invalid result; the caller owns the atomic write.
+    """
+    if not head_source or existing_target is None:
+        return None
+    source_language, target_language = _translation_languages(repo_config)
+
+    # These helpers are shared with commit-mode filtering. Import lazily to
+    # keep the translation primitive independent of analyzer initialization.
+    from diff_analyzer import (
+        find_related_resources_resource_card_sections,
+        preserve_base_related_resources_resource_card_sections,
+        remove_related_resources_resource_card_sections,
+        should_ignore_related_resources_resource_card_sections,
+    )
+
+    protected_sections = []
+    if should_ignore_related_resources_resource_card_sections(
+        {"mode": source_mode, "repo_config": repo_config}
+    ):
+        _, target_sections = remove_related_resources_resource_card_sections(existing_target)
+        if target_sections:
+            head_source, _ = preserve_base_related_resources_resource_card_sections(
+                existing_target, head_source
+            )
+            if head_source is None:
+                return None
+            protected_sections = find_related_resources_resource_card_sections(head_source)
+        else:
+            head_source, _ = remove_related_resources_resource_card_sections(head_source)
+
+    output = []
+    fragments = []
+
+    def translate_prose(content):
+        for block in split_into_blocks(content):
+            if _is_non_translatable_block(block):
+                output.append(block)
+            else:
+                output.extend(_collect_fragments(
+                    fragments, block, prior=existing_target,
+                ))
+
+    lines = head_source.splitlines(keepends=True)
+    start = 0
+    for section in protected_sections:
+        if section["start"] < start:
+            continue
+        translate_prose("".join(lines[start:section["start"]]))
+        output.append("".join(lines[section["start"]:section["end"]]))
+        start = section["end"]
+    translate_prose("".join(lines[start:]))
+
+    if not _resolve_fragments(
+        fragments, ai_client,
+        source_language, target_language,
+        glossary_matcher, source_mode,
+    ):
+        return None
+    translated = render_fragments(output)
+    if (compare_custom_content_structure(source_file_path, head_source, translated)
+            or compare_heading_structure(source_file_path, head_source, translated)):
+        return None
+    return translated
 
 
 @file_log_context("source_file_path")
@@ -1148,8 +1236,7 @@ def reconcile_restructured_file(
             return None
         return reconciled
 
-    source_language = repo_config.get("source_language", "English")
-    target_language = repo_config.get("target_language", "Chinese")
+    source_language, target_language = _translation_languages(repo_config)
 
     section_ids, section_source = _build_section_context(head_blocks)
 

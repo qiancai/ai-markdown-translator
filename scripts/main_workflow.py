@@ -745,6 +745,10 @@ def process_regular_modified_file(source_file_path, file_sections, file_diff, so
 
         for key, section_info in enhanced_sections.items():
             source_entry = source_diff_dict.get(key, {})
+            if source_entry.get('operation') == 'deleted':
+                # Matching and validation already identified the target range.
+                # Step 3 marks it for deletion; no translation is needed.
+                continue
             version_mark_result = None
             if source_entry.get('operation') == 'modified':
                 version_mark_result = reconcile_version_mark_only_change(
@@ -819,8 +823,8 @@ def process_regular_modified_file(source_file_path, file_sections, file_diff, so
                 ai_updated_sections = {}
         else:
             thread_safe_print(
-                "   ♻️  All matched sections used deterministic/minimal heading "
-                "updates — skipping normal section translation"
+                "   ♻️  All matched sections use deterministic updates or deletions "
+                "— skipping normal section translation"
             )
 
         # Step 3: Update match_source_diff_to_target.json with results

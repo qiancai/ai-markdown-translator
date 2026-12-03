@@ -2907,6 +2907,155 @@ class CommitSyncLinkFinalizerTest(unittest.TestCase):
             self.assertIn("[连接](other.md#connect)", guide.read_text(encoding="utf-8"))
 
 
+class ExistingAddedFileRetryIntegrationTest(unittest.TestCase):
+    source = '# Guide\n\nNew encryption policy.\n\n```sql\nSELECT 1;\n```\n'
+    target = '# ガイド\n\n古い暗号化設定。\n'
+
+    def run_group(self, tmpdir, fail=False, config_overrides=None):
+        class AI:
+            def chat_completion(self, messages, temperature=0.1):
+                if fail:
+                    return ''
+                prompt = messages[0]['content']
+                marker = 'Fragment translation input (JSON):\n'
+                if marker in prompt:
+                    data = json.loads(prompt.split(marker, 1)[1])
+                    return json.dumps({f['id']: f['source'] for f in data['fragments']})
+                return prompt.split('Content to translate:\n', 1)[-1]
+
+        config = {
+            'source_language': 'English', 'target_language': 'Japanese',
+            'target_local_path': tmpdir, 'ignore_resource_card_section': True,
+        }
+        config.update(config_overrides or {})
+        context = {
+            'mode': 'commit', 'base_ref': '1111111', 'head_ref': '2222222',
+            'repo_config': config,
+        }
+        changed_file = SimpleNamespace(filename='guide.md', status='added', patch='')
+        stats = workflow.TranslationStats()
+
+        def source_at_ref(path, context, github, ref_name):
+            # The persisted retry starts before source-file creation.
+            if ref_name == 'base_ref':
+                raise RuntimeError('Source does not exist at the old cursor')
+            return self.source
+
+        with mock.patch.object(workflow, 'TARGET_REPO_PATH', tmpdir), mock.patch.object(
+            workflow, 'analyze_source_changes', return_value=(
+                {}, {}, {}, {'guide.md': self.source}, [], {}, {}, [], [], [], set(), {}, {}
+            )
+        ), mock.patch.object(workflow, 'get_source_ref_content', side_effect=source_at_ref), \
+            mock.patch.object(workflow, 'git_add_changes'), \
+            mock.patch.object(workflow, 'git_add_successful_task_changes'):
+            result = workflow.process_translation_group(
+                'stale retry', source_files_translation_mode='incremental',
+                source_files='guide.md', source_folder='', diff_context=context,
+                filtered_changed_files=[changed_file], pr_diff='',
+                github_client=object(), ai_client=AI(), repo_config=config,
+                repo_configs={}, glossary_matcher=None, commit_ignore_files=[],
+                translation_stats=stats,
+            )
+        return result, stats
+
+    def test_existing_added_target_is_rebuilt_and_retry_is_cleared(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir, 'guide.md')
+            target.write_text(self.target)
+            Path(tmpdir, 'latest_translation_commit.json').write_text(json.dumps({
+                'target': 'release-8.5', 'sha': '1111111',
+                'pending': {'guide.md': '1111111'},
+            }))
+
+            result, stats = self.run_group(tmpdir)
+
+            self.assertEqual(self.source, target.read_text())
+            self.assertEqual({'guide.md'}, result['successful_file_paths'])
+            self.assertEqual(['guide.md'], stats.succeeded)
+            self.assertEqual([], stats.failed)
+            self.assertEqual([], stats.structure_errors)
+            self.assertTrue(workflow.update_retry_cursor_ledger(
+                tmpdir, stats, result['successful_file_paths'],
+                source_branch='release-8.5', source_head_ref='2222222',
+            ))
+            self.assertEqual(({}, set()), workflow.load_retry_cursor_groups(tmpdir))
+
+    def test_failed_rebuild_preserves_target_and_old_retry_cursor(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir, 'guide.md')
+            target.write_text(self.target)
+
+            result, stats = self.run_group(tmpdir, fail=True)
+
+            self.assertEqual(self.target, target.read_text())
+            self.assertEqual(set(), result['successful_file_paths'])
+            self.assertEqual([], stats.succeeded)
+            self.assertEqual(1, len(stats.failed))
+            self.assertEqual({'guide.md': '1111111'}, stats.retry_refs)
+            self.assertTrue(workflow.update_retry_cursor_ledger(
+                tmpdir, stats, set(), source_branch='release-8.5', source_head_ref='2222222',
+            ))
+            self.assertEqual(
+                ({'1111111': {'guide.md'}}, {'guide.md'}),
+                workflow.load_retry_cursor_groups(tmpdir),
+            )
+
+    def test_genuinely_new_target_still_uses_normal_creation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, stats = self.run_group(tmpdir)
+            self.assertIn('New encryption policy.', Path(tmpdir, 'guide.md').read_text())
+            self.assertEqual({'guide.md'}, result['successful_file_paths'])
+            self.assertEqual([], stats.failed)
+
+    def test_empty_existing_target_is_rebuilt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir, 'guide.md')
+            target.write_text('')
+            result, stats = self.run_group(tmpdir)
+            self.assertEqual(self.source, target.read_text())
+            self.assertEqual({'guide.md'}, result['successful_file_paths'])
+            self.assertEqual([], stats.failed)
+
+    def test_missing_language_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir, 'guide.md')
+            target.write_text(self.target)
+            result, stats = self.run_group(tmpdir, config_overrides={'target_language': ''})
+            self.assertEqual(self.target, target.read_text())
+            self.assertEqual(set(), result['successful_file_paths'])
+            self.assertEqual(1, len(stats.failed))
+            self.assertIn('target_language', stats.failed[0][1])
+            self.assertEqual({'guide.md': '1111111'}, stats.retry_refs)
+
+    def test_existing_target_is_not_read_until_reconciliation_starts(self):
+        original = workflow.reconcile_restructured_files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, 'guide.md').write_text(self.target)
+            with mock.patch.object(
+                workflow, 'read_target_file_content', wraps=workflow.read_target_file_content
+            ) as read_target:
+                def reconcile(*args, **kwargs):
+                    read_target.assert_not_called()
+                    return original(*args, **kwargs)
+
+                with mock.patch.object(workflow, 'reconcile_restructured_files', side_effect=reconcile):
+                    result, stats = self.run_group(tmpdir)
+            self.assertEqual({'guide.md'}, result['successful_file_paths'])
+            self.assertEqual([], stats.failed)
+
+    def test_external_symlink_is_not_eligible_for_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as outside:
+            external = Path(outside, 'guide.md')
+            external.write_text('External content must be preserved.\n')
+            Path(tmpdir, 'guide.md').symlink_to(external)
+            with mock.patch.object(workflow, 'reconcile_added_file') as reconcile:
+                result, stats = self.run_group(tmpdir)
+            reconcile.assert_not_called()
+            self.assertEqual('External content must be preserved.\n', external.read_text())
+            self.assertEqual(set(), result['successful_file_paths'])
+            self.assertEqual(1, len(stats.failed))
+
+
 class IndexCursorFeedbackIntegrationTest(unittest.TestCase):
     def run_index_group(self, tmpdir, response):
         class IndexAI:

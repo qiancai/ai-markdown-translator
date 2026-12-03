@@ -2223,7 +2223,7 @@ def extract_intro_section_content(file_lines):
     return intro_content, start_idx + 1, end_line
 
 
-def detect_intro_section_changes(operations, file_lines):
+def detect_intro_section_changes(operations, file_lines, base_file_lines=None):
     """
     Detect if the intro section has any changes.
     Returns: (has_intro_changes, first_level2_line)
@@ -2231,39 +2231,14 @@ def detect_intro_section_changes(operations, file_lines):
     if not file_lines:
         return False, 0
     
-    # Find the first level-2 header line
-    first_level2_line = 0
-    for i, line in enumerate(file_lines, 1):
-        if line.strip().startswith('## '):
-            first_level2_line = i
-            break
-    
-    if first_level2_line == 0:
-        # No level-2 header, entire file is considered intro
-        first_level2_line = len(file_lines) + 1
-    
-    # Check if any operations affect the intro section (before first_level2_line)
-    has_changes = False
-    
-    for added_line in operations.get('added_lines', []):
-        if added_line['line_number'] < first_level2_line:
-            has_changes = True
-            break
-    
-    if not has_changes:
-        for modified_line in operations.get('modified_lines', []):
-            if modified_line['line_number'] < first_level2_line:
-                has_changes = True
-                break
-    
-    if not has_changes:
-        for deleted_line in operations.get('deleted_lines', []):
-            # Deleted lines have line numbers from the old file
-            # We need to check if they were in the intro section
-            if deleted_line['line_number'] < first_level2_line:
-                has_changes = True
-                break
-    
+    first_level2_line = find_first_level2_line(file_lines) or len(file_lines) + 1
+    base_lines = file_lines if base_file_lines is None else base_file_lines
+    base_level2_line = find_first_level2_line(base_lines) or len(base_lines) + 1
+    # Deleted lines use BASE coordinates; deletion can move the first HEAD
+    # subsection onto the exact line where the removed introduction began.
+    has_changes = has_changes_in_range(
+        operations, 1, first_level2_line, 1, base_level2_line
+    )
     return has_changes, first_level2_line
 
 
@@ -2788,7 +2763,12 @@ def build_source_diff_dict(modified_sections, added_sections, deleted_sections, 
     file_lines = split_normalized_lines(file_content)
     base_file_lines = split_normalized_lines(base_file_content)
     added_heading_prefix_lines, _ = collect_added_heading_prefix_lines(file_lines, operations)
-    has_intro_changes, first_level2_line = detect_intro_section_changes(operations, file_lines)
+    has_intro_changes, first_level2_line = detect_intro_section_changes(
+        operations, file_lines, base_file_lines
+    )
+    base_first_level2_line = (
+        find_first_level2_line(base_file_lines) or len(base_file_lines) + 1
+    )
     
     if has_intro_changes:
         verbose_thread_safe_print(f"   🎯 Pre-section changes detected (before line {first_level2_line})")
@@ -2806,9 +2786,9 @@ def build_source_diff_dict(modified_sections, added_sections, deleted_sections, 
             operations, 1, fm_end, 1, base_fm_end)
         
         intro_start = first_heading if first_heading else first_level2_line
-        base_intro_start = base_first_heading if base_first_heading else first_level2_line
+        base_intro_start = base_first_heading if base_first_heading else base_first_level2_line
         has_intro_body_changes = has_changes_in_range(
-            operations, intro_start, first_level2_line, base_intro_start, first_level2_line)
+            operations, intro_start, first_level2_line, base_intro_start, base_first_level2_line)
         
         if has_fm_changes:
             verbose_thread_safe_print(f"   📋 Frontmatter changes detected (before first # heading)")
@@ -2851,8 +2831,8 @@ def build_source_diff_dict(modified_sections, added_sections, deleted_sections, 
                          if not is_in_intro_section(int(k))}
         
         # Filter deleted sections
-        deleted_sections = {k: v for k, v in deleted_sections.items() 
-                           if not is_in_intro_section(int(k))}
+        deleted_sections = {k: v for k, v in deleted_sections.items()
+                           if int(k) >= base_first_level2_line}
         
         verbose_thread_safe_print(f"   🔍 After filtering intro section: {len(modified_sections)} modified, {len(added_sections)} added, {len(deleted_sections)} deleted")
     

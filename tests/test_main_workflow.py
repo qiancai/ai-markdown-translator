@@ -490,6 +490,65 @@ class MainWorkflowRegressionTest(unittest.TestCase):
         self.assertIn("missing_source_section", reason)
         process_modified_sections.assert_not_called()
 
+    def run_deleted_section_update(self, mixed_failure=False):
+        original = '# ガイド\n\n## 廃止 {#obsolete}\n\n削除する内容。\n\n## 維持 {#keep}\n\n保持する内容。\n'
+        source = {
+            'deleted_3': {'operation': 'deleted', 'new_line_number': None,
+                          'original_hierarchy': '## Obsolete',
+                          'old_content': '## Obsolete\n\nOld content.\n', 'new_content': None},
+        }
+        matched = {
+            'deleted_3': {'source_operation': 'deleted', 'target_line': '3',
+                          'target_hierarchy': '## 廃止 {#obsolete}',
+                          'target_content': '## 廃止 {#obsolete}\n\n削除する内容。\n'},
+        }
+        if mixed_failure:
+            source['modified_7'] = {
+                'operation': 'modified', 'new_line_number': 7,
+                'original_hierarchy': '## Keep',
+                'old_content': '## Keep\n\nOld.\n', 'new_content': '## Keep\n\nNew.\n',
+            }
+            matched['modified_7'] = {
+                'source_operation': 'modified', 'target_line': '7',
+                'target_hierarchy': '## 維持 {#keep}', 'target_content': '保持する内容。',
+            }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir, 'guide.md')
+            target.write_text(original)
+            Path(tmpdir, 'guide-source-diff-dict.json').write_text(json.dumps(source))
+            with mock.patch.object(main_workflow, 'ensure_temp_output_dir', return_value=tmpdir), \
+                mock.patch.object(main_workflow, 'check_source_token_limit', return_value=(True, 0, 50000)), \
+                mock.patch('diff_analyzer.get_target_hierarchy_and_content', return_value=(
+                    {3: '## 廃止 {#obsolete}', 7: '## 維持 {#keep}'}, original.splitlines()
+                )), \
+                mock.patch('section_matcher.match_source_diff_to_target', return_value=matched), \
+                mock.patch.object(main_workflow, 'process_modified_sections', return_value=[
+                    ('guide.md', False, {})
+                ]) as translate:
+                success, reason = main_workflow.process_regular_modified_file(
+                    'guide.md', {'sections': {}}, 'File: guide.md\n@@ -3,4 +3,0 @@',
+                    {'mode': 'commit'}, object(), object(),
+                    {'target_repo': 'acme/docs', 'target_local_path': tmpdir,
+                     'prefer_local_target_for_read': True,
+                     'source_language': 'English', 'target_language': 'Japanese'},
+                    120, return_details=True,
+                )
+            written = target.read_text()
+        return success, reason, written, original, translate
+
+    def test_pure_section_deletion_skips_translation_and_preserves_neighbor(self):
+        success, reason, written, _, translate = self.run_deleted_section_update()
+        self.assertTrue(success, reason)
+        self.assertEqual('# ガイド\n\n## 維持 {#keep}\n\n保持する内容。\n', written)
+        translate.assert_not_called()
+
+    def test_mixed_file_keeps_deletion_unapplied_when_translation_fails(self):
+        success, _, written, original, translate = self.run_deleted_section_update(True)
+        self.assertFalse(success)
+        self.assertEqual(original, written)
+        translate.assert_called_once()
+        self.assertEqual({'modified_7'}, set(translate.call_args.args[0]['guide.md']['sections']))
+
     def test_regular_modified_file_applies_heading_level_only_without_ai_on_target_line_offset(self):
         source_diff_dict = {
             "modified_20": {

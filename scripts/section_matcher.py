@@ -10,6 +10,7 @@ from github import Github
 from openai import OpenAI
 from log_sanitizer import sanitize_exception_message
 from product_specific_handler import get_product_name
+from heading_anchor_utils import EXPLICIT_HEADING_ANCHOR_RE, build_heading_anchor_slug
 
 from workflow_logging import (
     thread_safe_print, verbose_thread_safe_print,
@@ -1026,6 +1027,41 @@ def extract_step_number(title):
     return None
 
 
+def find_explicit_anchor_match(hierarchy, target_hierarchy):
+    """Match prose headings by a unique target anchor, never by fuzzy text.
+
+    Localized headings often retain the source slug as an explicit anchor.
+    Require the same heading level and a globally unique anchor. Code headings
+    keep their existing identifier-matching path instead of accepting a
+    translated identifier merely because its anchor matches.
+    """
+    source_leaf = hierarchy.split(' > ')[-1]
+    if '`' in source_leaf:
+        return None
+    source_level = get_heading_level(source_leaf)
+    if source_level is None:
+        return None
+    explicit = EXPLICIT_HEADING_ANCHOR_RE.search(source_leaf)
+    anchor = (
+        explicit.group(1) if explicit else
+        # Use the same raw heading text as translation preprocessing. Cleaning
+        # titles for text matching would remove version-mark contents entirely.
+        build_heading_anchor_slug(source_leaf)
+    )
+    if not anchor:
+        return None
+    matches = []
+    for line, target in target_hierarchy.items():
+        leaf = target.split(' > ')[-1]
+        target_anchor = EXPLICIT_HEADING_ANCHOR_RE.search(leaf)
+        if target_anchor and target_anchor.group(1) == anchor:
+            matches.append((line, target, get_heading_level(leaf)))
+    if len(matches) != 1 or matches[0][2] != source_level:
+        return None
+    line, target, _ = matches[0]
+    return {"target_line": str(line), "target_hierarchy": target}
+
+
 def is_direct_match_candidate(hierarchy):
     """Return True if the hierarchy should bypass batched AI matching."""
     if not hierarchy:
@@ -1427,6 +1463,7 @@ def match_source_diff_to_target(
     batched_ai_sections = OrderedDict()
     bottom_sections = OrderedDict()  # Only bottom-added sections should be here
     matching_hierarchies = OrderedDict()
+    anchor_matches = {}
     
     for key, hierarchy in source_hierarchies.items():
         source_info = source_entries.get(key, {})
@@ -1435,6 +1472,10 @@ def match_source_diff_to_target(
         else:
             matching_hierarchy = hierarchy
         matching_hierarchies[key] = matching_hierarchy
+        if source_info.get('operation') in ('modified', 'deleted'):
+            anchor_match = find_explicit_anchor_match(matching_hierarchy, target_hierarchy)
+            if anchor_match:
+                anchor_matches[key] = anchor_match
 
         # Check if this is an intro section (highest priority)
         if hierarchy == "intro_section" or key == "intro_section":
@@ -1442,6 +1483,8 @@ def match_source_diff_to_target(
         # Only bottom-added sections should skip matching and append to end.
         elif hierarchy.startswith('bottom-added-'):
             bottom_sections[key] = hierarchy
+        elif key in anchor_matches:
+            direct_match_sections[key] = matching_hierarchy
         elif is_direct_match_candidate(matching_hierarchy):
             direct_match_sections[key] = matching_hierarchy
         else:
@@ -1538,6 +1581,8 @@ def match_source_diff_to_target(
                 "target_line": "-1",  # Special marker for bottom-added sections
                 "target_hierarchy": hierarchy
             }
+        elif key in anchor_matches:
+            result = anchor_matches[key]
         elif key in batched_ai_results:
             verbose_thread_safe_print(f"      🤖 Using batched AI match result")
             result = batched_ai_results[key]

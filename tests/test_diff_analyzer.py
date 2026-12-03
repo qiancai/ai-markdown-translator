@@ -98,6 +98,52 @@ def make_full_rewrite_patch(base_content, head_content):
 
 
 class DiffAnalyzerContextTest(unittest.TestCase):
+    def test_intro_deletion_uses_base_boundary_when_head_syntax_moves_up(self):
+        base = (
+            '# Command\n\nDescription.\n\n> **Note:**\n>\n> Requires a license.\n\n'
+            '## Syntax\n\n```sql\nCOMMAND;\n```\n'
+        )
+        head = '# Command\n\nDescription.\n\n## Syntax\n\n```sql\nCOMMAND;\n```\n'
+        patch = '\n'.join(list(difflib.unified_diff(base.splitlines(), head.splitlines()))[2:])
+        file = SimpleNamespace(filename='command.md', status='modified', patch=patch)
+        operations = analyze_diff_operations(file, base_content=base, head_content=head)
+        diff = build_source_diff_dict(
+            {}, {}, {}, build_hierarchy_dict(head), build_hierarchy_dict(base),
+            operations, head, base,
+        )
+        self.assertIn('intro_section', diff)
+        self.assertIn('Requires a license.', diff['intro_section']['old_content'])
+        self.assertNotIn('Requires a license.', diff['intro_section']['new_content'])
+        self.assertNotIn('## Syntax', diff['intro_section']['old_content'])
+        self.assertNotIn('## Syntax', diff['intro_section']['new_content'])
+
+    def test_deletion_after_intro_is_not_misclassified_when_intro_grows(self):
+        base = '# Guide\n\nIntro.\n\n## Body\n\nRemove this.\n'
+        head = '# Guide\n\nIntro.\n\n' + '\n'.join(['Extra.'] * 10) + '\n\n## Body\n'
+        # Delete-only operations from the body must not fall into the expanded
+        # HEAD introduction just because their BASE line numbers are smaller.
+        operations = {'added_lines': [], 'modified_lines': [], 'deleted_lines': [
+            {'line_number': 7, 'content': 'Remove this.', 'is_header': False},
+        ]}
+        self.assertFalse(diff_analyzer.detect_intro_section_changes(
+            operations, head.splitlines(), base.splitlines()
+        )[0])
+
+    def test_missing_base_h1_does_not_create_an_empty_intro_update(self):
+        base = 'Preamble.\n\nRemove this.\n\n## Body\n\nUnchanged.\n'
+        head = 'Preamble.\n\n## Body\n\nUnchanged.\n'
+        patch = '\n'.join(list(difflib.unified_diff(base.splitlines(), head.splitlines()))[2:])
+        operations = analyze_diff_operations(
+            SimpleNamespace(filename='guide.md', status='modified', patch=patch),
+            base_content=base, head_content=head,
+        )
+        diff = build_source_diff_dict(
+            {}, {}, {}, build_hierarchy_dict(head), build_hierarchy_dict(base),
+            operations, head, base,
+        )
+        self.assertIn('frontmatter', diff)
+        self.assertNotIn('intro_section', diff)
+
     def setUp(self):
         self.temp_output_dir = SCRIPTS_DIR / "temp_output"
         self.generated_file = self.temp_output_dir / "guide-source-diff-dict.json"

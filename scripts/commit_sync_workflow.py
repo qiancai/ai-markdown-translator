@@ -73,7 +73,7 @@ from file_updater import (
     extract_added_explicit_heading_anchors,
     preprocess_diff_for_heading_anchor_stability,
 )
-from structural_reconciler import reconcile_restructured_file
+from structural_reconciler import reconcile_added_file, reconcile_restructured_file
 from file_deleter import process_deleted_files
 from file_io import atomic_write_text, read_safe_target_text
 from formatting_sync import apply_formatting_only_change_with_ai_fallback
@@ -1402,8 +1402,9 @@ def reconcile_restructured_files(
     glossary_matcher,
     translation_stats,
     successful_file_paths,
+    source_added_files=(),
 ):
-    """Reconcile restructured files in place, reusing existing translations.
+    """Reconcile existing files, reusing translations only with a source BASE.
 
     Each successfully reconciled file is written to the target and recorded as
     a success. If an existing translated file cannot be reconciled safely, keep
@@ -1421,7 +1422,7 @@ def reconcile_restructured_files(
     for file_path in sorted(restructured_files):
         started = time.monotonic()
         existing_target = read_target_file_content(TARGET_REPO_PATH, file_path)
-        if not existing_target:
+        if existing_target is None or (not existing_target and file_path not in source_added_files):
             thread_safe_print(
                 f"   ℹ️  Reconciler: no existing target for {file_path}; "
                 "using full translation"
@@ -1438,7 +1439,12 @@ def reconcile_restructured_files(
 
         try:
             head_source = get_source_ref_content(file_path, diff_context, github_client, "head_ref")
-            base_source = get_source_ref_content(file_path, diff_context, github_client, "base_ref")
+            # A retry can predate source-file creation even though a manual
+            # translation already exists. There is no BASE snapshot to reuse.
+            base_source = (
+                "" if file_path in source_added_files else
+                get_source_ref_content(file_path, diff_context, github_client, "base_ref")
+            )
         except Exception as e:
             mark_reconciliation_failure(
                 f"could not load source for {file_path}: "
@@ -1463,7 +1469,7 @@ def reconcile_restructured_files(
             )
             continue
 
-        if rr_ignore:
+        if rr_ignore and file_path not in source_added_files:
             _, target_resource_sections = remove_related_resources_resource_card_sections(
                 existing_target
             )
@@ -1495,11 +1501,17 @@ def reconcile_restructured_files(
                 )
 
         try:
-            reconciled = reconcile_restructured_file(
+            reconcile = (
+                reconcile_added_file if file_path in source_added_files
+                else reconcile_restructured_file
+            )
+            source_args = (
+                (head_source, existing_target) if file_path in source_added_files
+                else (head_source, base_source, existing_target)
+            )
+            reconciled = reconcile(
                 file_path,
-                head_source,
-                base_source,
-                existing_target,
+                *source_args,
                 ai_client,
                 repo_config,
                 glossary_matcher=glossary_matcher,
@@ -1748,6 +1760,29 @@ def process_translation_group(
             }
             added_files.pop(file_path)
             restructured_files.discard(file_path)
+
+    # A stale per-file cursor can classify a source as added while its target
+    # already exists. Rebuild from HEAD with the existing wording as reference,
+    # rather than failing in file_adder or pretending the old BASE is available.
+    existing_added_files = {
+        file.filename for file in filtered_changed_files
+        if getattr(file, "status", "") == "added"
+        and file.filename in added_files
+        and file.filename not in full_translation_file_paths
+        and (target_file_path := get_safe_target_file_path(TARGET_REPO_PATH, file.filename))
+        and os.path.isfile(target_file_path)
+    }
+    if existing_added_files:
+        thread_safe_print(
+            "\n♻️  Source additions with existing targets; rebuilding from HEAD: "
+            + ", ".join(sorted(existing_added_files))
+        )
+        reconcile_restructured_files(
+            existing_added_files, added_files, full_translation_file_paths,
+            diff_context, github_client, ai_client, repo_config, glossary_matcher,
+            translation_stats, successful_file_paths,
+            source_added_files=existing_added_files,
+        )
 
     # Restructured files were rerouted to added_files by
     # detect_restructured_file() in analyze_source_changes().  They need
