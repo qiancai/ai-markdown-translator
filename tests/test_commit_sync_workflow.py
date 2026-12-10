@@ -2761,6 +2761,102 @@ class CommitSyncWorkflowHelpersTest(unittest.TestCase):
         self.assertEqual(1, len(stats.structure_errors))
 
 
+class AnchorFormattingRetryIntegrationTest(unittest.TestCase):
+    def test_scheduled_sync_reports_formatting_but_only_retries_incomplete_files(self):
+        for defect in ("format", "missing", "wrapper", "partial"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as tmpdir:
+                source = "# Guide\n\n## `PD_cluster_slow_tikv_nums`\n\nBody.\n"
+                target = (
+                    "# ガイド <!--Corresponding EN commit: 1111111-->\n\n"
+                    "## PD {#pd_cluster_slow_tikv_nums}\n\n本文。\n"
+                )
+                if defect == "missing":
+                    target = target.replace(" {#pd_cluster_slow_tikv_nums}", "")
+                if defect == "wrapper":
+                    source += '<CustomContent plan="premium">\n</CustomContent>\n'
+                Path(tmpdir, "guide.md").write_text(target, encoding="utf-8")
+                ledger = Path(tmpdir, "latest_translation_commit.json")
+                ledger.write_text(json.dumps({
+                    "target": "release-8.5", "sha": "2222222",
+                    "pending": {"guide.md": "1111111"},
+                }))
+                changed = SimpleNamespace(filename="guide.md", status="modified", patch="")
+                context = {
+                    "mode": "commit", "base_ref": "1111111", "head_ref": "3333333",
+                    "changed_files": [changed],
+                }
+                pr_diff = (
+                    "File: guide.md\n@@ -2,0 +3,1 @@\n"
+                    "+## `PD_cluster_slow_tikv_nums`\n" + "-" * 80
+                )
+
+                def process_group(*args, **kwargs):
+                    stats = kwargs["translation_stats"]
+                    stats.mark_success("guide.md")
+                    if defect == "partial":
+                        stats.mark_partial("guide.md", "Missing translated paragraph")
+                        stats.set_retry_ref("guide.md", "1111111")
+                    workflow.validate_successful_translation_structures(
+                        {"guide.md"}, context, object(), stats,
+                        repo_config={"source_language": "English", "target_language": "Japanese"},
+                        pr_diff=pr_diff,
+                    )
+                    return {"successful_file_paths": {"guide.md"}, "counts": {}}
+
+                settings = {
+                    "SOURCE_REPO": "acme/docs", "TARGET_REPO": "acme/docs-ja",
+                    "GITHUB_TOKEN": "test", "TARGET_REPO_PATH": tmpdir,
+                    "SOURCE_BASE_REF": "2222222", "SOURCE_HEAD_REF": "3333333",
+                    "SOURCE_BRANCH": "release-8.5", "SOURCE_FILES": "",
+                    "SOURCE_FULL_FILES": "", "SOURCE_FOLDER": "",
+                    "SOURCE_FILES_TRANSLATION_MODE": "incremental",
+                    "COMMIT_SYNC_RUN_TYPE": "scheduled", "SOURCE_REPO_PATH": "",
+                    "TARGET_REF": "", "FINALIZE_INTERNAL_LINK_TITLES": False,
+                }
+                with ExitStack() as stack:
+                    for name, value in settings.items():
+                        stack.enter_context(mock.patch.object(workflow, name, value))
+                    stack.enter_context(mock.patch.object(workflow, "clean_temp_output_dir"))
+                    stack.enter_context(mock.patch.object(workflow.Auth, "Token"))
+                    stack.enter_context(mock.patch.object(workflow, "Github"))
+                    stack.enter_context(mock.patch.object(
+                        workflow, "UnifiedAIClient", return_value=SimpleNamespace(model="fake"),
+                    ))
+                    stack.enter_context(mock.patch.object(workflow, "load_glossary", return_value=[]))
+                    stack.enter_context(mock.patch.object(workflow, "create_glossary_matcher"))
+                    stack.enter_context(mock.patch.object(
+                        workflow, "build_incremental_diff_context", return_value=context,
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        workflow, "split_changed_files_by_corresponding_en_commit",
+                        return_value=([changed], {}, {"guide.md"}),
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        workflow, "process_translation_group", side_effect=process_group,
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        workflow, "get_source_ref_content", return_value=source,
+                    ))
+                    stack.enter_context(mock.patch.object(workflow, "git_add_changes"))
+                    write_report = stack.enter_context(mock.patch.object(
+                        workflow.TranslationStats, "write_failure_report", autospec=True,
+                    ))
+                    workflow.main()
+                    stats = write_report.call_args.args[0]
+                    workflow.RunReport.write_failure_report(stats, tmpdir)
+
+                self.assertTrue(stats.structure_errors)
+                self.assertIn("guide.md", Path(tmpdir, "translation-failures.md").read_text())
+                updated = json.loads(ledger.read_text())
+                self.assertEqual("3333333", updated["sha"])
+                if defect == "format":
+                    self.assertNotIn("pending", updated)
+                    self.assertNotIn("Corresponding EN commit", Path(tmpdir, "guide.md").read_text())
+                else:
+                    self.assertEqual({"guide.md": "1111111"}, updated["pending"])
+                    self.assertIn("Corresponding EN commit: 1111111", Path(tmpdir, "guide.md").read_text())
+
+
 class CommitSyncLinkFinalizerTest(unittest.TestCase):
     def test_waits_for_all_cursor_groups_and_keeps_first_snapshot(self):
         guide_diff = SimpleNamespace(

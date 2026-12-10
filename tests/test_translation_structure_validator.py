@@ -138,6 +138,42 @@ class TranslationStructureValidatorTest(unittest.TestCase):
 
         self.assertIsNone(issue)
 
+    def test_separator_variants_are_reported_without_retry(self):
+        issue = compare_expected_heading_anchors(
+            "guide.md",
+            "# ガイド\n## PD {#pd_cluster_slow_tikv_nums}\n",
+            ["pd-cluster-slow-tikv-nums"],
+            source_content="# Guide\n## `PD_cluster_slow_tikv_nums`\n",
+        )
+        self.assertIsNotNone(issue)
+        self.assertFalse(issue.retry_required)
+        self.assertFalse(issue.to_dict()["retry_required"])
+
+    def test_missing_or_ambiguous_anchor_variants_still_retry(self):
+        cases = [
+            # No explicit anchor, or an unrelated anchor, cannot prove alignment.
+            ("# G\n## A\n", "# J\n## 設定\n", ["a"]),
+            ("# G\n## A_B\n", "# J\n## 設定 {#other}\n", ["a-b"]),
+            # A same-size replacement must not hide the missing section.
+            ("# G\n## A_B\n## C_D\n",
+             "# J\n## C {#c_d}\n## A {#a_b}\n", ["a-b", "c-d"]),
+            ("# G\n## A_B\n## C\n", "# J\n## A {#a_b}\n", ["a-b"]),
+            # Duplicate and colliding identities are not unambiguous.
+            ("# G\n## A_B\n## A_B\n",
+             "# J\n## A {#a_b}\n## A {#a_b}\n", ["a-b", "a-b"]),
+            ("# G\n## A_B\n## C\n",
+             "# J\n## A {#a_b}\n## C {#a-b}\n", ["a-b", "a-b"]),
+            ("# G\n## A_B\n## Other {#a_b}\n",
+             "# J\n## A {#a_b}\n## C {#c}\n", ["a-b"]),
+        ]
+        for source, target, expected in cases:
+            with self.subTest(source=source, target=target):
+                issue = compare_expected_heading_anchors(
+                    "guide.md", target, expected, source_content=source,
+                )
+                self.assertIsNotNone(issue)
+                self.assertTrue(issue.retry_required)
+
     def test_extract_custom_content_tags_skips_code_blocks_and_keeps_inline_order(self):
         content = "\n".join(
             [

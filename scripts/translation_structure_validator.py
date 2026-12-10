@@ -23,6 +23,7 @@ class StructureValidationIssue:
     source_compact: str = ""
     target_compact: str = ""
     first_difference: str = ""
+    retry_required: bool = True
 
     def to_dict(self):
         return {
@@ -31,6 +32,7 @@ class StructureValidationIssue:
             "source_compact": self.source_compact,
             "target_compact": self.target_compact,
             "first_difference": self.first_difference,
+            "retry_required": self.retry_required,
         }
 
 
@@ -231,6 +233,7 @@ def compare_expected_heading_anchors(
     file_path,
     target_content,
     expected_anchors,
+    source_content=None,
 ):
     """Report prompt-time changed-heading anchors missing from the target."""
     expected = [anchor for anchor in (expected_anchors or []) if anchor]
@@ -249,6 +252,35 @@ def compare_expected_heading_anchors(
     if not missing:
         return None
 
+    # Only an aligned, unambiguous separator variant is a formatting issue.
+    # Missing anchors, moved sections, and unknown source content still retry.
+    format_only = False
+    if (
+        source_content is not None
+        and extract_heading_levels(source_content) == extract_heading_levels(target_content)
+    ):
+        source_ids = extract_source_heading_identities(source_content)
+        target_ids = []
+        for _, line in iter_markdown_content_lines(target_content):
+            heading = HEADING_RE.match(line)
+            if not heading or len(heading.group(1)) == 1:
+                continue
+            anchor = EXPLICIT_HEADING_ANCHOR_RE.search(heading.group(2))
+            target_ids.append(anchor.group(1).strip() if anchor else "")
+        normalized_source_counts = Counter(
+            anchor.replace("_", "-") for anchor in source_ids
+        )
+        normalized_target_ids = [anchor.replace("_", "-") for anchor in target_ids]
+        normalized_targets = Counter(normalized_target_ids)
+        format_only = all(
+            anchor in source_ids
+            and normalized_source_counts[anchor.replace("_", "-")] == 1
+            and normalized_targets[anchor.replace("_", "-")] == 1
+            and normalized_target_ids[source_ids.index(anchor)]
+            == anchor.replace("_", "-")
+            for anchor in expected
+        )
+
     first_missing = missing[0]
     return StructureValidationIssue(
         file_path=file_path,
@@ -256,6 +288,7 @@ def compare_expected_heading_anchors(
         source_compact=_compact_heading_identities(expected),
         target_compact=_compact_heading_identities(target_anchors),
         first_difference=f"expected anchor {{#{first_missing}}} is missing from target",
+        retry_required=not format_only,
     )
 
 
@@ -566,6 +599,7 @@ def validate_markdown_heading_structures(
                 file_path,
                 target_content,
                 expected_anchors,
+                source_content=source_content,
             )
 
         for issue in (

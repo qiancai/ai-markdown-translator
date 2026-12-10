@@ -625,10 +625,11 @@ def validate_successful_translation_structures(
     for issue in issues:
         thread_safe_print(f"      - {issue.file_path}: {issue.reason}")
         translation_stats.mark_structure_error(issue)
-        translation_stats.set_retry_ref(
-            issue.file_path,
-            diff_context.get("base_ref", "") if isinstance(diff_context, dict) else "",
-        )
+        if issue.retry_required:
+            translation_stats.set_retry_ref(
+                issue.file_path,
+                diff_context.get("base_ref", "") if isinstance(diff_context, dict) else "",
+            )
 
     return issues
 
@@ -2467,6 +2468,7 @@ def main():
     }
     incomplete_translation_paths.update(
         issue.file_path for issue in translation_stats.structure_errors
+        if issue.retry_required
     )
     marker_update_paths -= incomplete_translation_paths
 
